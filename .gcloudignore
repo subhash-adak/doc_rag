@@ -1,0 +1,65 @@
+# Standard files to ignore
+.git
+.github
+.gitignore
+.gitattributes
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+.venv
+venv/
+env/
+ENV/
+.env
+.env.example
+
+src/solar-century-492018-b4-2b5a78182cc6.json
+
+# IDE and editors
+.vscode
+.idea
+*.swp
+*.swo
+.sublime-project
+.sublime-workspace
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project
+uploads/
+logs/
+*.db
+*.sqlite
+
+# Documentation
+*.md
+!README.md
+
+# Testing
+.pytest_cache
+.coverage
+htmlcov/
+tests/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose.yml
+
+# CI/CD
+.github/
+.gitlab-ci.yml
+.circleci/
+.

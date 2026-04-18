@@ -2,13 +2,15 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sqlalchemy.orm import Session
 import uuid
 import os
+import tempfile
 from datetime import datetime
 
-from src.app.v1.core.config import settings
+from src.core.config import settings
 from src.app.v1.models.database import Document, DocumentChunk, UserStats, DocumentStatus
 from src.app.v1.utils.text_extractor import TextExtractor
 from src.app.v1.services.embedding_service import EmbeddingService
 from src.app.v1.services.pinecone_service import PineconeService
+from src.app.v1.services.gcs_service import GCSService
 
 class DocumentProcessor:
     
@@ -28,7 +30,8 @@ class DocumentProcessor:
         file_path: str,
         file_type: str,
         user_id: str,
-        db: Session
+        db: Session,
+        is_gcs: bool = False
     ):
         """
         Background task to process uploaded document
@@ -37,12 +40,33 @@ class DocumentProcessor:
         3. Create embeddings
         4. Store in Pinecone
         5. Update MySQL
+        
+        Args:
+            document_id: Document ID
+            file_path: Either local file path or GCS blob name
+            file_type: File extension (PDF, DOCX, etc.)
+            user_id: User ID
+            db: Database session
+            is_gcs: Whether file is stored in GCS
         """
+        local_file_path = file_path
+        temp_dir = None
+        
         try:
             print(f"📄 Processing document: {document_id}")
             
+            # If file is in GCS, download it temporarily
+            if is_gcs:
+                gcs_service = GCSService()
+                temp_dir = tempfile.mkdtemp()
+                temp_filename = f"{document_id}.{file_type.lower()}"
+                local_file_path = os.path.join(temp_dir, temp_filename)
+                
+                print(f"📥 Downloading from GCS: {file_path}")
+                gcs_service.download_to_temp_file(file_path, local_file_path)
+            
             # 1. Extract text
-            text, doc_metadata = TextExtractor.extract_text(file_path, file_type)
+            text, doc_metadata = TextExtractor.extract_text(local_file_path, file_type)
             
             if not text or len(text.strip()) < 10:
                 raise Exception("No text content extracted from document")
@@ -53,7 +77,7 @@ class DocumentProcessor:
             
             # 3. Create embeddings (batch)
             chunk_texts = chunks
-            embeddings = self.embedding_service.create_embeddings_batch(chunk_texts)
+            embeddings = await self.embedding_service.create_embeddings_batch(chunk_texts)
             print(f"🧮 Created {len(embeddings)} embeddings")
             
             # 4. Prepare data for Pinecone
@@ -131,6 +155,16 @@ class DocumentProcessor:
                 db.commit()
             
             raise
+        
+        finally:
+            # Cleanup temp directory
+            if temp_dir and os.path.exists(temp_dir):
+                try:
+                    import shutil
+                    shutil.rmtree(temp_dir)
+                    print(f"🧹 Cleaned up temp directory: {temp_dir}")
+                except Exception as e:
+                    print(f"⚠️  Warning: Could not clean temp directory: {e}")
     
     def _estimate_page(self, chunk_idx: int, file_type: str, metadata: dict) -> int:
         """

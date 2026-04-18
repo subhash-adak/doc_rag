@@ -1,0 +1,50 @@
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv
+.env.local
+venv/
+env/
+ENV/
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+*.sublime-project
+*.sublime-workspace
+
+# Project specific
+uploads/
+logs/
+*.db
+*.sqlite
+.DS_Store
+
+# Dependencies
+node_modules/
+package-lock.json
+
+# Testing
+.pytest_cache
+.coverage
+htmlcov/
+
+# Build
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Docker
+Dockerfile
+.dockerignore

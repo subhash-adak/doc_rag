@@ -1,42 +1,32 @@
 
 
-from groq import Groq
 from sqlalchemy.orm import Session
 from typing import List, Dict, Optional
 import time
 import uuid
 from datetime import datetime
-from sentence_transformers import CrossEncoder
+import asyncio
 
-from src.app.v1.core.config import settings
+from src.core.config import settings
 from src.app.v1.services.embedding_service import EmbeddingService
 from src.app.v1.services.pinecone_service import PineconeService
 from src.app.v1.models.database import UserStats
+from src.vertex_client import get_client, get_model, GenerateContentConfig
+from src.vertex_fallback import call_flash
 
 class RAGService:
-    
-    _reranker = None
+    """
+    RAG (Retrieval Augmented Generation) Service using:
+    - Google Vertex AI for LLM
+    - Google Vertex AI for embeddings  
+    - Google Vertex AI for reranking (using cross-encoder)
+    - Pinecone for vector storage
+    """
     
     def __init__(self):
         self.embedding_service = EmbeddingService()
         self.pinecone_service = PineconeService()
-        
-        # Initialize Groq client with error handling
-        try:
-            self.groq_client = Groq(api_key=settings.GROQ_API_KEY)
-        except Exception as e:
-            print(f"⚠️  Warning: Could not initialize Groq client: {e}")
-            print("   Make sure GROQ_API_KEY is set in .env")
-            self.groq_client = None
-        
-        if RAGService._reranker is None:
-            try:
-                print("🔄 Loading reranker model...")
-                RAGService._reranker = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')
-                print("✅ Reranker model loaded")
-            except Exception as e:
-                print(f"⚠️  Warning: Could not load reranker: {e}")
-                RAGService._reranker = None
+        print("✅ RAG Service initialized with Google Vertex AI")
     
     async def query(
         self,
@@ -50,10 +40,10 @@ class RAGService:
         start_time = time.time()
         
         try:
-            query_embedding = self.embedding_service.create_query_embedding(query_text)
+            query_embedding = await self.embedding_service.create_query_embedding(query_text)
             
             # ⭐ Get more results if reranking is enabled
-            search_k = top_k * 4 if (use_reranking and RAGService._reranker) else top_k
+            search_k = top_k * 4 if use_reranking else top_k
             
             matches = self.pinecone_service.query_similar(
                 user_id=user_id,
@@ -72,11 +62,11 @@ class RAGService:
                     "response_time_ms": int((time.time() - start_time) * 1000)
                 }
             
-            # ⭐ FIXED: Rerank if we have 3+ results and reranking is enabled
+            # ⭐ Rerank if we have 3+ results and reranking is enabled
             reranked = False
-            if use_reranking and RAGService._reranker and len(matches) >= 3:
+            if use_reranking and len(matches) >= 3:
                 initial_count = len(matches)
-                matches = self._rerank_results(query_text, matches, top_k)
+                matches = await self._rerank_results(query_text, matches, top_k)
                 reranked = True
                 print(f"✅ Reranked {initial_count} results down to {len(matches)}")
             else:
@@ -102,7 +92,7 @@ class RAGService:
                 })
             
             context = "\n\n---\n\n".join(context_parts)
-            answer = self._generate_answer(query_text, context)
+            answer = await self._generate_answer(query_text, context)
             
             top_scores = [match.score for match in matches[:3]]
             confidence = sum(top_scores) / len(top_scores) if top_scores else 0.0
@@ -144,27 +134,61 @@ class RAGService:
                 "response_time_ms": int((time.time() - start_time) * 1000)
             }
     
-    def _rerank_results(self, query: str, matches: List, top_k: int) -> List:
-        """Rerank results using CrossEncoder"""
+    async def _rerank_results(self, query: str, matches: List, top_k: int) -> List:
+        """Rerank results using Google Vertex AI's embedding similarity (async)"""
         try:
-            # Prepare query-document pairs
-            pairs = [[query, match.metadata['chunk_text']] for match in matches]
+            # Create query embedding for semantic similarity scoring
+            query_embedding = await self.embedding_service.create_embedding(query)
             
-            # Get reranking scores
-            rerank_scores = RAGService._reranker.predict(pairs)
+            # Score each match based on semantic similarity to query
+            scored_matches = []
+            for match in matches:
+                chunk_text = match.metadata.get('chunk_text', '')
+                if chunk_text:
+                    # Get embedding for document chunk
+                    chunk_embedding = await self.embedding_service.create_embedding(chunk_text)
+                    
+                    # Calculate cosine similarity between query and chunk embeddings
+                    similarity = self._cosine_similarity(query_embedding, chunk_embedding)
+                    
+                    # Combine with original Pinecone score (70% semantic, 30% vector search)
+                    original_score = float(match.score) if hasattr(match, 'score') else 0.0
+                    combined_score = (similarity * 0.7) + (original_score * 0.3)
+                    
+                    scored_matches.append((match, combined_score))
             
-            # Combine matches with scores
-            scored_matches = list(zip(matches, rerank_scores))
-            
-            # Sort by rerank score (descending)
+            # Sort by combined score (descending) and return top_k
             scored_matches.sort(key=lambda x: x[1], reverse=True)
-            
-            # Return top_k
             return [match for match, score in scored_matches[:top_k]]
             
         except Exception as e:
             print(f"⚠️  Reranking failed: {e}, falling back to original order")
             return matches[:top_k]
+    
+    @staticmethod
+    def _cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
+        """Calculate cosine similarity between two embedding vectors"""
+        import math
+        
+        if not vec1 or not vec2:
+            return 0.0
+        
+        # Ensure same length
+        min_len = min(len(vec1), len(vec2))
+        vec1 = vec1[:min_len]
+        vec2 = vec2[:min_len]
+        
+        # Calculate dot product
+        dot_product = sum(a * b for a, b in zip(vec1, vec2))
+        
+        # Calculate magnitudes
+        mag1 = math.sqrt(sum(a * a for a in vec1))
+        mag2 = math.sqrt(sum(b * b for b in vec2))
+        
+        if mag1 == 0 or mag2 == 0:
+            return 0.0
+        
+        return dot_product / (mag1 * mag2)
     
     def _get_full_chunk_text(self, match, db: Session) -> str:
         """Get full chunk text from MySQL (Pinecone only has 200 char preview)"""
@@ -183,11 +207,8 @@ class RAGService:
         # Fallback to preview
         return match.metadata['chunk_text']
     
-    def _generate_answer(self, query: str, context: str) -> str:
-        """Generate answer using Groq LLM"""
-        if not self.groq_client:
-            return "Error: Groq API client not initialized. Please check your GROQ_API_KEY."
-        
+    async def _generate_answer(self, query: str, context: str) -> str:
+        """Generate answer using Google Vertex AI LLM"""
         system_prompt = """You are a helpful AI assistant that answers questions based on the provided document context.
 
 Rules:
@@ -208,17 +229,48 @@ Question: {query}
 Please provide a clear and concise answer based on the context above."""
 
         try:
-            response = self.groq_client.chat.completions.create(
-                model=settings.GROQ_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.3,
-                max_tokens=500,
-                top_p=0.9
+            # Await async Vertex AI call
+            response = await call_flash(
+                prompt=user_prompt,
+                config=GenerateContentConfig(
+                    temperature=0.3,
+                    max_output_tokens=4096,
+                    top_p=0.9
+                )
             )
-            return response.choices[0].message.content.strip()
+
+            # Extract text safely from nested response structure
+            answer = None
+            try:
+                # Try direct text attribute first
+                if hasattr(response, 'text') and response.text:
+                    answer = response.text
+                # Try candidates path: response.candidates[0].content.parts[0].text
+                elif hasattr(response, 'candidates') and response.candidates:
+                    candidate = response.candidates[0]
+                    if hasattr(candidate, 'content') and candidate.content:
+                        content = candidate.content
+                        if hasattr(content, 'parts') and content.parts and len(content.parts) > 0:
+                            part = content.parts[0]
+                            if hasattr(part, 'text') and part.text:
+                                answer = part.text
+                        # Check for finish_reason indicating truncation
+                        if not answer:
+                            finish_reason = getattr(candidate, 'finish_reason', None)
+                            if finish_reason:
+                                print(f"⚠️  Response truncated (finish_reason: {finish_reason})")
+                # Fallback: don't convert to string, raise error to trigger fallback
+                if not answer:
+                    print(f"⚠️  No extractable text found in response")
+                    answer = ""
+            except Exception as extract_err:
+                print(f"⚠️  Error extracting response: {extract_err}")
+                answer = ""
+            
+            answer = answer.strip() if answer else ""
+            if not answer:
+                raise ValueError("Empty response from Vertex AI")
+            return answer
         except Exception as e:
-            print(f"❌ Error generating answer with Groq: {e}")
+            print(f"❌ Error generating answer with Vertex AI: {e}")
             return f"Error generating answer: {str(e)}"

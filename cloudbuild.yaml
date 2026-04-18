@@ -1,0 +1,52 @@
+steps:
+  # Step 1: Build the Docker image
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/doc-rag:$SHORT_SHA'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/doc-rag:latest'
+      - '.'
+
+  # Step 2: Push the image to Container Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - 'gcr.io/$PROJECT_ID/doc-rag:$SHORT_SHA'
+
+  # Step 3: Deploy to Cloud Run
+  - name: 'gcr.io/cloud-builders/run'
+    args:
+      - 'deploy'
+      - 'doc-rag'
+      - '--image'
+      - 'gcr.io/$PROJECT_ID/doc-rag:$SHORT_SHA'
+      - '--region'
+      - 'us-central1'
+      - '--platform'
+      - 'managed'
+      - '--allow-unauthenticated'
+      - '--set-env-vars'
+      - 'DATABASE_URL=${_DATABASE_URL},PINECONE_API_KEY=${_PINECONE_API_KEY},VERTEX_AI_PROJECT_ID=${_VERTEX_AI_PROJECT_ID},USE_GCS=${_USE_GCS},GCS_BUCKET_NAME=${_GCS_BUCKET_NAME},GCS_PROJECT_ID=${_GCS_PROJECT_ID}'
+      - '--service-account'
+      - 'doc-rag@$PROJECT_ID.iam.gserviceaccount.com'
+
+images:
+  - 'gcr.io/$PROJECT_ID/doc-rag:$SHORT_SHA'
+  - 'gcr.io/$PROJECT_ID/doc-rag:latest'
+
+# Substitute variables (set these in Cloud Build trigger)
+substitutions:
+  _DATABASE_URL: 'mysql+pymysql://user:password@host:3306/doc_rag'
+  _PINECONE_API_KEY: 'your-api-key'
+  _VERTEX_AI_PROJECT_ID: 'your-project-id'
+  _USE_GCS: 'True'
+  _GCS_BUCKET_NAME: 'doc-rag-v1'
+  _GCS_PROJECT_ID: 'your-project-id'
+
+options:
+  machineType: 'N1_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY
+  
+timeout: '1800s'

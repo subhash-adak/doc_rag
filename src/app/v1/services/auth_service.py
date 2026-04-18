@@ -7,10 +7,10 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 import uuid
 
-from src.app.v1.core.config import settings
+from src.core.config import settings
 from src.app.v1.models.database import User, UserStats
 from src.app.v1.models.schemas import UserCreate, UserLogin, Token, TokenData
-from src.app.v1.database.connection import get_db
+from src.database.connection import get_db
 
 # Password hashing
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")

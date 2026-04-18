@@ -1,7 +1,7 @@
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
-from src.app.v1.core.config import settings
+from src.core.config import settings
 
 # Create engine
 engine = create_engine(

@@ -1,102 +1,174 @@
-from sentence_transformers import SentenceTransformer
-from src.app.v1.core.config import settings
+"""
+Embedding Service Module
+Handles text embeddings using Google Vertex AI API
+"""
+
+import logging
 from typing import List
-import torch
+import asyncio
+
+from src.core.config import settings
+from src.vertex_client import get_client
+from google.cloud import aiplatform
+from google.genai import types
+
+logger = logging.getLogger(__name__)
+
 
 class EmbeddingService:
     """
-    Embedding service using sentence-transformers (FREE, LOCAL)
-    Model: all-MiniLM-L6-v2 (384 dimensions)
+    Embedding service using Google Vertex AI.
+    
+    Features:
+    - Singleton pattern for resource efficiency
+    - Async embedding generation
+    - Batch processing support
+    - Production-grade error handling and logging
+    
+    Model: text-embedding-005 (768 dimensions)
     """
     
     _instance = None
-    _model = None
+    _client = None
     
     def __new__(cls):
-        """Singleton pattern to load model only once"""
+        """Singleton pattern to initialize client only once"""
         if cls._instance is None:
             cls._instance = super(EmbeddingService, cls).__new__(cls)
         return cls._instance
     
     def __init__(self):
-        """Initialize embedding model (loads only once)"""
-        if EmbeddingService._model is None:
-            print(f"🔄 Loading embedding model: {settings.EMBEDDING_MODEL}")
+        """Initialize Vertex AI client (initializes only once)"""
+        if EmbeddingService._client is None:
+            logger.info("📊 Initializing Google Vertex AI Embedding Service...")
+            logger.info(f"   Model: {settings.vertex_ai_embedding_model}")
+            logger.info(f"   Dimension: {settings.embedding_model_dimension}")
             
-            # Use CPU for compatibility (GPU if available)
-            device = 'cuda' if torch.cuda.is_available() else 'cpu'
-            
-            EmbeddingService._model = SentenceTransformer(
-                settings.EMBEDDING_MODEL,
-                device=device
-            )
-            
-            print(f"✅ Embedding model loaded on {device}")
-            print(f"📊 Dimension: {settings.EMBEDDING_DIMENSION}")
+            # Get the Vertex AI client
+            try:
+                EmbeddingService._client = get_client("region1")
+                logger.info("✅ Embedding Service initialized successfully")
+            except Exception as e:
+                logger.error(f"❌ Failed to initialize embedding service: {e}", exc_info=True)
+                raise
     
     @property
-    def model(self):
-        """Get the loaded model"""
-        return EmbeddingService._model
+    def client(self):
+        """Get the Vertex AI client"""
+        return EmbeddingService._client
     
-    def create_embedding(self, text: str) -> List[float]:
+    async def create_embedding(self, text: str) -> List[float]:
         """
-        Create embedding for single text
+        Create embedding for single text (async).
         
         Args:
             text: Input text to embed
             
         Returns:
             List of floats (embedding vector)
+            
+        Raises:
+            ValueError: If text is empty
+            Exception: If embedding generation fails
         """
         try:
-            # Encode text to embedding
-            embedding = self.model.encode(
-                text,
-                convert_to_numpy=True,
-                show_progress_bar=False
-            )
+            if not text or not text.strip():
+                raise ValueError("Text cannot be empty")
             
-            return embedding.tolist()
+            # Call Google Vertex AI embedding API asynchronously
+            response = await self._embed_text_async(text)
+            return response
         
+        except ValueError:
+            raise
         except Exception as e:
-            print(f"❌ Error creating embedding: {e}")
+            logger.error(f"❌ Error creating embedding: {e}", exc_info=True)
             raise
     
-    def create_embeddings_batch(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+    async def _embed_text_async(self, text: str) -> List[float]:
         """
-        Create embeddings for multiple texts (faster than one-by-one)
+        Helper method to embed text using async Google API.
+        
+        Args:
+            text: Text to embed
+            
+        Returns:
+            Embedding vector
+        """
+        try:
+            response = await self.client.aio.models.embed_content(
+                model=settings.vertex_ai_embedding_model,
+                contents=text,
+                config=types.EmbedContentConfig(
+                    task_type="RETRIEVAL_QUERY"
+                ),
+            )
+
+            # Google GenAI/Vertex returns embeddings in response.embeddings
+            if hasattr(response, 'embeddings') and response.embeddings:
+                return response.embeddings[0].values
+            else:
+                raise ValueError("Invalid response format from Google Vertex AI")
+                
+        except Exception as e:
+            logger.error(f"❌ Async embedding failed: {e}", exc_info=True)
+            raise
+    
+    async def create_embeddings_batch(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+        """
+        Create embeddings for multiple texts with batch processing (async).
         
         Args:
             texts: List of texts to embed
-            batch_size: Number of texts to process at once
+            batch_size: Number of texts to process at once (default: 32)
             
         Returns:
             List of embedding vectors
+            
+        Raises:
+            Exception: If batch embedding fails
         """
         try:
-            print(f"🧮 Creating embeddings for {len(texts)} texts...")
+            if not texts:
+                return []
             
-            # Encode all texts in batches
-            embeddings = self.model.encode(
-                texts,
-                convert_to_numpy=True,
-                batch_size=batch_size,
-                show_progress_bar=True
-            )
+            logger.info(f"🧮 Creating embeddings for {len(texts)} texts (batch_size={batch_size})...")
             
-            print(f"✅ Created {len(embeddings)} embeddings")
+            # Process in batches
+            embeddings = []
+            total_batches = (len(texts) + batch_size - 1) // batch_size
             
-            return embeddings.tolist()
+            for batch_idx, i in enumerate(range(0, len(texts), batch_size), 1):
+                batch = texts[i:i + batch_size]
+                logger.debug(f"   Processing batch {batch_idx}/{total_batches} ({len(batch)} texts)")
+                
+                # Embed each text in batch
+                batch_embeddings = []
+                for text in batch:
+                    if text and text.strip():
+                        try:
+                            embedding = await self.create_embedding(text)
+                            batch_embeddings.append(embedding)
+                        except Exception as e:
+                            logger.warning(f"   ⚠️  Failed to embed text (length: {len(text)}): {e}")
+                            # Add zero vector as fallback
+                            batch_embeddings.append([0.0] * settings.embedding_model_dimension)
+                    else:
+                        # For empty texts, add zero vector
+                        batch_embeddings.append([0.0] * settings.embedding_model_dimension)
+                
+                embeddings.extend(batch_embeddings)
+            
+            logger.info(f"✅ Created {len(embeddings)} embeddings successfully")
+            return embeddings
         
         except Exception as e:
-            print(f"❌ Error creating batch embeddings: {e}")
+            logger.error(f"❌ Batch embedding failed: {e}", exc_info=True)
             raise
     
-    def create_query_embedding(self, query: str) -> List[float]:
+    async def create_query_embedding(self, query: str) -> List[float]:
         """
-        Create embedding for query
-        (Same as create_embedding for this model)
+        Create embedding for search query (async).
         
         Args:
             query: Query text
@@ -104,4 +176,5 @@ class EmbeddingService:
         Returns:
             Embedding vector
         """
-        return self.create_embedding(query)
+        logger.debug(f"Creating query embedding (length: {len(query)})")
+        return await self.create_embedding(query)

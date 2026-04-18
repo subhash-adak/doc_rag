@@ -28,13 +28,11 @@ langchain-core==1.2.7
 langchain-text-splitters==1.1.0
 pinecone-client==3.1.0
 
-# Embedding
-sentence-transformers==2.3.1
-hf-xet==1.2.0
-torch>=2.2.0
-
-# Groq
-groq==1.0.0
+# Google Vertex AI
+google-genai>=0.3.0
+google-cloud-aiplatform>=1.40.0
+google-auth>=2.25.0
+google-cloud-storage>=2.10.0
 
 # Utilities
 aiofiles==23.2.1

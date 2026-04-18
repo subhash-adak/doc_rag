@@ -5,7 +5,7 @@ import uuid
 import os
 import shutil
 
-from src.app.v1.core.config import settings
+from src.core.config import settings
 from src.app.v1.models.schemas import (
     DocumentUploadResponse, 
     DocumentResponse, 
@@ -16,16 +16,17 @@ from src.app.v1.models.database import User, Document, DocumentChunk, UserStats,
 from src.app.v1.services.auth_service import get_current_user
 from src.app.v1.services.document_processor import DocumentProcessor
 from src.app.v1.services.pinecone_service import PineconeService
-from src.app.v1.database.connection import get_db
-from src.app.v1.database.connection import SessionLocal
+from src.app.v1.services.gcs_service import GCSService
+from src.database.connection import get_db
+from src.database.connection import SessionLocal
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
-async def process_document_background(document_id, file_path, file_type, user_id):
+async def process_document_background(document_id, file_path, file_type, user_id, is_gcs=False):
     db = SessionLocal()
     try:
         processor = DocumentProcessor()
-        await processor.process_document(document_id, file_path, file_type, user_id, db)
+        await processor.process_document(document_id, file_path, file_type, user_id, db, is_gcs)
     finally:
         db.close()
 
@@ -80,24 +81,37 @@ async def upload_document(
             detail="File is empty"
         )
     
-    # 3. Create document ID and file path
+    # 3. Create document ID and upload to GCS or local storage
     document_id = str(uuid.uuid4())
-    user_upload_dir = os.path.join(settings.UPLOAD_DIR, current_user.user_id)
-    os.makedirs(user_upload_dir, exist_ok=True)
     
-    file_path = os.path.join(user_upload_dir, f"{document_id}.{file_ext}")
+    if settings.USE_GCS:
+        # Upload to Google Cloud Storage
+        try:
+            gcs_service = GCSService()
+            file_content = await file.read()
+            blob_name = gcs_service.generate_gcs_blob_name(current_user.user_id, document_id, file_ext)
+            file_path = gcs_service.upload_file(file_content, blob_name)
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Error uploading file to cloud storage: {str(e)}"
+            )
+    else:
+        # Fallback to local file storage
+        user_upload_dir = os.path.join(settings.UPLOAD_DIR, current_user.user_id)
+        os.makedirs(user_upload_dir, exist_ok=True)
+        file_path = os.path.join(user_upload_dir, f"{document_id}.{file_ext}")
+        
+        try:
+            with open(file_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Error saving file: {str(e)}"
+            )
     
-    # 4. Save file to disk
-    try:
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error saving file: {str(e)}"
-        )
-    
-    # 5. Create document entry in database
+    # 4. Create document entry in database
     file_type_enum = FileType[file_ext.upper()]
     
     new_document = Document(
@@ -114,10 +128,19 @@ async def upload_document(
     db.commit()
     db.refresh(new_document)
     
-    background_tasks.add_task(
-        process_document_background,
-        document_id, file_path, file_ext.upper(), current_user.user_id
-    )
+    # 5. Add processing task with GCS blob name if using GCS
+    if settings.USE_GCS:
+        gcs_service = GCSService()
+        blob_name = gcs_service.generate_gcs_blob_name(current_user.user_id, document_id, file_ext)
+        background_tasks.add_task(
+            process_document_background,
+            document_id, blob_name, file_ext.upper(), current_user.user_id, is_gcs=True
+        )
+    else:
+        background_tasks.add_task(
+            process_document_background,
+            document_id, file_path, file_ext.upper(), current_user.user_id, is_gcs=False
+        )
     
     return DocumentUploadResponse(
         document_id=document_id,
@@ -127,6 +150,126 @@ async def upload_document(
         status="processing",
         message="Document uploaded successfully. Processing in background."
     )
+
+
+@router.post("/upload/batch", response_model=List[DocumentUploadResponse], status_code=status.HTTP_201_CREATED)
+async def upload_documents_batch(
+    background_tasks: BackgroundTasks,
+    files: List[UploadFile] = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Upload multiple documents at once. Each file will be validated, saved,
+    a DB record will be created, and processing will be scheduled in the background.
+    """
+    responses: List[DocumentUploadResponse] = []
+
+    if not files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No files provided"
+        )
+
+    # Only create local dir if not using GCS
+    if not settings.USE_GCS:
+        user_upload_dir = os.path.join(settings.UPLOAD_DIR, current_user.user_id)
+        os.makedirs(user_upload_dir, exist_ok=True)
+    
+    gcs_service = GCSService() if settings.USE_GCS else None
+
+    for file in files:
+        if not file.filename:
+            continue
+
+        file_ext = file.filename.split('.')[-1].lower()
+        if file_ext not in settings.ALLOWED_EXTENSIONS_LIST:
+            # skip unsupported file types but include a message
+            responses.append(DocumentUploadResponse(
+                document_id="",
+                filename=file.filename,
+                file_type=file_ext.upper(),
+                file_size=0,
+                status="failed",
+                message=f"File type not supported. Allowed: {', '.join(settings.ALLOWED_EXTENSIONS_LIST)}"
+            ))
+            continue
+
+        document_id = str(uuid.uuid4())
+        
+        # Upload to GCS or local storage
+        if settings.USE_GCS:
+            try:
+                file_content = await file.read()
+                file_size = len(file_content)
+                blob_name = gcs_service.generate_gcs_blob_name(current_user.user_id, document_id, file_ext)
+                file_path = gcs_service.upload_file(file_content, blob_name)
+            except Exception as e:
+                responses.append(DocumentUploadResponse(
+                    document_id=document_id,
+                    filename=file.filename,
+                    file_type=file_ext.upper(),
+                    file_size=0,
+                    status="failed",
+                    message=f"Error uploading file to cloud storage: {str(e)}"
+                ))
+                continue
+        else:
+            # Local file storage
+            file_path = os.path.join(user_upload_dir, f"{document_id}.{file_ext}")
+            try:
+                with open(file_path, "wb") as buffer:
+                    shutil.copyfileobj(file.file, buffer)
+                file_size = os.path.getsize(file_path)
+            except Exception as e:
+                responses.append(DocumentUploadResponse(
+                    document_id=document_id,
+                    filename=file.filename,
+                    file_type=file_ext.upper(),
+                    file_size=0,
+                    status="failed",
+                    message=f"Error saving file: {str(e)}"
+                ))
+                continue
+
+        # Create DB record
+        file_type_enum = FileType[file_ext.upper()]
+        new_document = Document(
+            document_id=document_id,
+            user_id=current_user.user_id,
+            filename=file.filename,
+            file_type=file_type_enum,
+            file_size=file_size,
+            file_path=file_path,
+            status=DocumentStatus.PROCESSING
+        )
+        db.add(new_document)
+        db.commit()
+        db.refresh(new_document)
+
+        # Schedule background processing
+        if settings.USE_GCS:
+            blob_name = gcs_service.generate_gcs_blob_name(current_user.user_id, document_id, file_ext)
+            background_tasks.add_task(
+                process_document_background,
+                document_id, blob_name, file_ext.upper(), current_user.user_id, is_gcs=True
+            )
+        else:
+            background_tasks.add_task(
+                process_document_background,
+                document_id, file_path, file_ext.upper(), current_user.user_id, is_gcs=False
+            )
+
+        responses.append(DocumentUploadResponse(
+            document_id=document_id,
+            filename=file.filename,
+            file_type=file_ext.upper(),
+            file_size=file_size,
+            status="processing",
+            message="Document uploaded successfully. Processing in background."
+        ))
+
+    return responses
 
 
 @router.get("/list", response_model=DocumentListResponse)

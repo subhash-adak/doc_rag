@@ -1,7 +1,7 @@
 from sqlalchemy import Column, String, Integer, BigInteger, Text, Enum, ForeignKey, JSON, Boolean
 from sqlalchemy.sql import func, text
 from sqlalchemy.dialects.mysql import DATETIME
-from src.app.v1.database.connection import Base
+from src.database.connection import Base
 import enum
 
 class DocumentStatus(str, enum.Enum):

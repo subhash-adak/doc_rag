@@ -1,5 +1,5 @@
 from pinecone import Pinecone, ServerlessSpec
-from src.app.v1.core.config import settings
+from src.core.config import settings
 from typing import List, Dict, Optional
 import time
 
@@ -24,7 +24,7 @@ class PineconeService:
             
             self.pc.create_index(
                 name=self.index_name,
-                dimension=settings.EMBEDDING_DIMENSION,  # 4096 for llama-text-embed-v2
+                dimension=settings.embedding_model_dimension,  # 768 for text-embedding-005
                 metric="cosine",
                 spec=ServerlessSpec(
                     cloud="aws",

@@ -14,7 +14,7 @@ from src.app.v1.models.schemas import (
 from src.app.v1.models.database import User
 from src.app.v1.services.auth_service import get_current_user
 from src.app.v1.services.chat_service import ChatService
-from src.app.v1.database.connection import get_db
+from src.database.connection import get_db
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 

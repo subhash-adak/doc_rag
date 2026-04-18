@@ -1,25 +1,24 @@
+import sys
+import os
 from sqlalchemy.orm import Session
 from typing import List, Dict, Optional
 import uuid
 from datetime import datetime, timedelta
 import time
 import re
-from groq import Groq
+import asyncio
 
-from src.app.v1.core.config import settings
+from src.core.config import settings
 from src.app.v1.models.database import ChatSession, ChatMessage, User
 from src.app.v1.services.rag_service import RAGService
+from src.vertex_client import get_client, get_model, GenerateContentConfig
+from src.vertex_fallback import call_flash
 
 class ChatService:
     
     def __init__(self):
         self.rag_service = RAGService()
-        try:
-            self.groq_client = Groq(api_key=settings.GROQ_API_KEY)
-            print("✅ Groq client initialized")
-        except Exception as e:
-            print(f"❌ Groq client failed: {e}")
-            self.groq_client = None
+
     
     def create_session(self, user_id: str, db: Session) -> ChatSession:
         """Create new chat session"""
@@ -119,7 +118,7 @@ class ChatService:
         generated_title = None
         if session.message_count == 2:
             print(f"🔵 First message in session, generating title...")
-            generated_title = self.generate_title(message)
+            generated_title = await self.generate_title(message)
             print(f"✅ Generated title: '{generated_title}'")
             session.title = generated_title
         
@@ -251,28 +250,20 @@ class ChatService:
         db.commit()
         return True
     
-    def generate_title(self, first_message: str) -> str:
+    async def generate_title(self, first_message: str) -> str:
         """
-        Generate concise title from first message using LLM
+        Generate concise title from first message using Google Vertex AI
         Falls back to smart extraction if LLM fails
         """
         print(f"🔵 Generating title from: '{first_message[:60]}...'")
         
         # Try LLM first
-        if self.groq_client:
-            try:
-                print("🔵 Calling Groq API...")
-                
-                response = self.groq_client.chat.completions.create(
-                    model=settings.GROQ_MODEL,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "You are a title generator. Create short, clear titles (3-5 words max) that capture the main topic. Return ONLY the title, no quotes, no markdown, no preamble."
-                        },
-                        {
-                            "role": "user",
-                            "content": f"""Create a title for this question:
+        try:
+            print("🔵 Calling Vertex AI API...")
+            
+            # Await async Vertex AI call
+            response = await call_flash(
+                prompt=f"""Create a title for this question:
 "{first_message[:200]}"
 
 Examples:
@@ -281,29 +272,58 @@ Examples:
 "Explain quantum physics" → Quantum Physics
 "What's in my resume?" → Resume Review
 "Hi / Hello / Good morning / How are you etc" → Greeting
-Title:"""
-                        }
-                    ],
+Title:""",
+                config=GenerateContentConfig(
                     temperature=0.3,
-                    max_tokens=15,
+                    max_output_tokens=50,
                     top_p=0.9
                 )
-                
-                raw_title = response.choices[0].message.content.strip()
-                print(f"🔵 Raw Groq response: '{raw_title}'")
-                
-                # ⭐ Clean the title
-                cleaned_title = self._clean_title(raw_title)
-                print(f"✅ Cleaned title: '{cleaned_title}'")
-                
-                # Validate
-                if cleaned_title and len(cleaned_title) >= 3:
-                    return cleaned_title[:100]
-                else:
-                    print("⚠️  Invalid title from Groq, using fallback")
-                    
-            except Exception as e:
-                print(f"⚠️  Groq failed: {e}, using fallback")
+            )
+            
+            # Extract text safely from nested response structure
+            raw_title = None
+            try:
+                # Try direct text attribute first
+                if hasattr(response, 'text') and response.text:
+                    raw_title = response.text
+                # Try candidates path: response.candidates[0].content.parts[0].text
+                elif hasattr(response, 'candidates') and response.candidates:
+                    candidate = response.candidates[0]
+                    if hasattr(candidate, 'content') and candidate.content:
+                        content = candidate.content
+                        if hasattr(content, 'parts') and content.parts and len(content.parts) > 0:
+                            part = content.parts[0]
+                            if hasattr(part, 'text') and part.text:
+                                raw_title = part.text
+                        # Check for finish_reason indicating truncation
+                        if not raw_title:
+                            finish_reason = getattr(candidate, 'finish_reason', None)
+                            if finish_reason:
+                                print(f"⚠️  Response truncated (finish_reason: {finish_reason})")
+                # Fallback to string conversion only if nothing else worked
+                if not raw_title:
+                    print(f"⚠️  No extractable text found in response, using fallback")
+                    raw_title = ""
+            except Exception as extract_err:
+                print(f"⚠️  Error extracting response: {extract_err}")
+                raw_title = ""
+            
+            raw_title = raw_title.strip() if raw_title else ""
+            if not raw_title:
+                raise ValueError("Empty response from Vertex AI")
+            print(f"🔵 Raw Vertex AI response: '{raw_title}'")
+            
+            # ⭐ Clean the title
+            cleaned_title = self._clean_title(raw_title)
+            print(f"✅ Cleaned title: '{cleaned_title}'")
+            
+            # Validate
+            if cleaned_title and len(cleaned_title) >= 3:
+                return cleaned_title[:100]
+            else:
+                print("⚠️  Invalid title from Vertex AI, using fallback")
+        except Exception as e:
+            print(f"⚠️  Vertex AI failed: {e}, using fallback")
         
         # Fallback: Smart extraction
         return self._extract_title_fallback(first_message)
