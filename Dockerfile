@@ -1,28 +1,36 @@
-# Use official Python runtime as base image
+# Base image
 FROM python:3.12-slim
+
+# Prevent Python from writing .pyc files & enable stdout logging
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
 
 # Set working directory
 WORKDIR /app
 
-# Install uv
+# Install system dependencies (critical for bcrypt, crypto, etc.)
+RUN apt-get update && apt-get install -y \
+    gcc \
+    build-essential \
+    libffi-dev \
+    libssl-dev \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv (fast package manager)
 RUN pip install --no-cache-dir uv
 
-# Copy project files
-COPY . .
+# Copy dependency files first (for Docker layer caching)
+COPY pyproject.toml uv.lock ./
 
-# Sync dependencies using uv
+# Install Python dependencies
 RUN uv sync --frozen
 
-# Set environment variables
-ENV PORT=8000
-ENV HOST=0.0.0.0
+# Copy rest of the application
+COPY . .
 
-# Expose port (Cloud Run uses PORT env variable)
-EXPOSE 8000
+# Expose port (Cloud Run uses 8080)
+EXPOSE 8080
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()"
-
-# Run the application
-CMD ["uv", "run", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Run the FastAPI app
+CMD ["uv", "run", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8080"]
